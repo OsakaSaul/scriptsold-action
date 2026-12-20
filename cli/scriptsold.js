@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// scriptsold: fail the build on dead APIs, ended runtimes and deprecated packages (row 5906).
-//   npx scriptsold scan [path] [--fail-on ended|scheduled|deprecated] [--days 90] [--json] [--sarif FILE]
+// scriptsold: fail the build on dead APIs, ended runtimes, deprecated packages and exploited vulnerabilities (rows 5906, 6001).
+//   npx scriptsold scan [path] [--fail-on kev|ended|scheduled|deprecated] [--days 90] [--json] [--sarif FILE]
 //                       [--markdown FILE] [--repo owner/name] [--offline]
 //   npx scriptsold scan --files a.js b.py ...   only these files (pre-commit passes the staged file names)
 //   npx scriptsold scan --staged                 only the staged copy of staged files, read through git (husky, lint-staged)
@@ -13,7 +13,7 @@ import { join, relative, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   VERSION, SITE, MAX_FILE_BYTES, IGNORE_FILES, makeIgnore, fileRole, apiFindings, readManifests, checkJobs,
-  dependencyFindings, sortFindings, failsBuild, textReport, markdownReport, sarif,
+  dependencyFindings, sortFindings, failsBuild, textReport, markdownReport, sarif, FAIL_ON, cliRisk, riskJson,
 } from './core.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -40,7 +40,7 @@ export function parseArgs(argv) {
     else if (o.files) o.files.push(t);
     else o.path = t;
   }
-  if (!['ended', 'scheduled', 'deprecated'].includes(o.failOn)) throw new Error('--fail-on takes ended, scheduled or deprecated');
+  if (!FAIL_ON.includes(o.failOn)) throw new Error('--fail-on takes kev, ended, scheduled or deprecated');
   if (!Number.isFinite(o.days) || o.days < 0) throw new Error('--days takes a number of days, 0 or more');
   if (o.staged && o.files) throw new Error('use --staged or --files, not both');
   return o;
@@ -95,7 +95,7 @@ async function check(jobs) {
   const res = { packages: [], runtimes: [], checked_on: null, failed: 0 };
   for (const job of jobs) {
     try {
-      const r = await fetch(`${SITE}/scan/api/check`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': UA }, body: JSON.stringify(job), signal: AbortSignal.timeout(30000) });
+      const r = await fetch(`${SITE}/scan/api/check`, { method: 'POST', headers: { 'content-type': 'application/json', 'user-agent': UA }, body: JSON.stringify({ ...job, vulns: true }), signal: AbortSignal.timeout(30000) });
       if (!r.ok) { res.failed += job.packages.length + job.runtimes.length; continue; }
       const d = await r.json();
       res.packages.push(...(d.packages || []));
@@ -112,15 +112,17 @@ const HELP = `scriptsold ${VERSION}: find dead and dying APIs, ended runtimes an
   scriptsold scan --files a.js b.py   scan only these files (pre-commit)
   scriptsold scan --staged            scan what is staged for the next commit
 
-  --fail-on ended|scheduled|deprecated   what fails the build (default: scheduled)
+  --fail-on kev|ended|scheduled|deprecated   what fails the build (default: scheduled)
+                  a vulnerability on CISA's Known Exploited list fails at every level; kev fails on nothing else;
+                  other known vulnerabilities fail at deprecated
   --days N        a scheduled end fails only within N days (default: 90)
   --json          print findings as JSON
   --sarif FILE    write SARIF 2.1.0 (GitHub code scanning)
   --markdown FILE write a Markdown report (job summary, PR comment)
   --repo o/name   link findings to scriptsold.com/repo/o/name (default: $GITHUB_REPOSITORY)
-  --offline       skip the end-of-life check (nothing is sent anywhere)
+  --offline       skip the end-of-life and vulnerability checks (nothing is sent anywhere)
 
-Code never leaves this machine. Only package names and versions are sent to scriptsold.com for the end-of-life check.
+Code never leaves this machine. Only package names and versions are sent to scriptsold.com for the end-of-life and vulnerability checks.
 Exit code 1 when a finding fails the build. Ignore paths in .scriptsoldignore.`;
 
 export async function main(argv, log = console.log) {
@@ -150,16 +152,17 @@ export async function main(argv, log = console.log) {
   const answers = o.offline ? { packages: [], runtimes: [] } : await check(checkJobs(manifests));
   const findings = sortFindings([...apiFindings(code, registry, { repo: o.repo }), ...dependencyFindings(manifests, answers, { repo: o.repo })]);
   const failing = new Set(findings.filter((f) => failsBuild(f, o.failOn, o.days, todayIso)));
+  const risk = cliRisk(findings, manifests, answers);
   const scanned = { code: code.length, manifests: manifests.length };
   const server = process.env.GITHUB_SERVER_URL || 'https://github.com';
   // On a pull request GITHUB_SHA is a temporary merge commit; the Action passes the head commit so links keep working.
   const sha = process.env.SCRIPTSOLD_SHA || process.env.GITHUB_SHA;
   const fileLink = o.repo && sha ? (file, line) => `${server}/${o.repo}/blob/${sha}/${file.split('/').map(encodeURIComponent).join('/')}#L${line}` : () => null;
-  if (o.sarif) writeFileSync(o.sarif, JSON.stringify(sarif(findings, { failing, todayIso }), null, 1));
-  if (o.markdown) writeFileSync(o.markdown, `${markdownReport(findings, { failing, todayIso, scanned, fileLink, failOn: o.failOn, days: o.days })}\n`);
-  if (o.json) log(JSON.stringify({ version: VERSION, checked_on: todayIso, scanned, failing: failing.size, unchecked: answers.failed || 0, findings: findings.map((f) => ({ ...f, fails: failing.has(f) })) }, null, 1));
+  if (o.sarif) writeFileSync(o.sarif, JSON.stringify(sarif(findings, { failing, todayIso, risk }), null, 1));
+  if (o.markdown) writeFileSync(o.markdown, `${markdownReport(findings, { failing, todayIso, scanned, fileLink, failOn: o.failOn, days: o.days, risk })}\n`);
+  if (o.json) log(JSON.stringify({ version: VERSION, checked_on: todayIso, scanned, failing: failing.size, unchecked: answers.failed || 0, risk_score: riskJson(risk), findings: findings.map((f) => ({ ...f, fails: failing.has(f) })) }, null, 1));
   else {
-    log(textReport(findings, { failing, todayIso, scanned }));
+    log(textReport(findings, { failing, todayIso, scanned, risk }));
     if (answers.failed) log(`(${answers.failed} packages or runtimes could not be checked this time.)`);
   }
   return failing.size ? 1 : 0;

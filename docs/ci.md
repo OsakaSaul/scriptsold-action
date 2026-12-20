@@ -12,7 +12,7 @@ Copy-paste versions of everything below: https://scriptsold.com/ci/
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/OsakaSaul/scriptsold-action
-    rev: v0.1.3
+    rev: v0.1.4
     hooks:
       - id: scriptsold
         # args: [--offline]          # nothing leaves the machine
@@ -46,16 +46,16 @@ Every staged file can go to it: it reads only code files and package manifests a
 
 ### GitHub Actions
 
-See the [README](../README.md): `uses: OsakaSaul/scriptsold-action@v0.1.3` adds a pull request comment, a job summary and code scanning alerts.
+See the [README](../README.md): `uses: OsakaSaul/scriptsold-action@v0.1.4` adds a pull request comment, a job summary and code scanning alerts.
 
 ### GitLab CI/CD
 
 ```yaml
 # .gitlab-ci.yml
 include:
-  - remote: 'https://raw.githubusercontent.com/OsakaSaul/scriptsold-action/v0.1.3/templates/scriptsold.yml'
+  - remote: 'https://raw.githubusercontent.com/OsakaSaul/scriptsold-action/v0.1.4/templates/scriptsold.yml'
     inputs:
-      fail-on: scheduled   # ended | scheduled | deprecated
+      fail-on: scheduled   # kev | ended | scheduled | deprecated
       days: '90'
 ```
 
@@ -129,7 +129,7 @@ Node 20 or later, then `npx --yes scriptsold scan .`. Exit code 0: nothing fails
 
 | Flag | What it does |
 |---|---|
-| `--fail-on ended\|scheduled\|deprecated` | What fails the build (default `scheduled`). |
+| `--fail-on kev\|ended\|scheduled\|deprecated` | What fails the build (default `scheduled`). A vulnerability on CISA's Known Exploited Vulnerabilities list fails at every level; other known vulnerabilities at `deprecated`. |
 | `--days N` | A scheduled end fails only within N days (default 90). |
 | `--files a.js b.py` | Scan only these files. |
 | `--staged` | Scan the staged copy of staged files. |
