@@ -13,8 +13,10 @@
 // without sign-in); the files themselves come from raw.githubusercontent.com, which that limit does not count.
 import { kindOf } from './manifests.js';
 
-export const LIMITS = { entries: 5000, codeFiles: 800, codeBytes: 300 * 1024, manifests: 40, manifestBytes: 5 * 1024 * 1024, totalBytes: 50 * 1024 * 1024 };
-const CODE_EXT = /\.(m?[jt]sx?|cjs|cts|mts|py|ipynb|sh|bash|zsh|rb|php|go|java|kt|kts|cs|swift|rs|scala|ex|exs|pl|r|lua|dart|vue|svelte|astro|html?|ya?ml|tf|ini|cfg|conf)$/i;   // no .md or .txt: a README that names an API is not a call to it
+// Row 7124: entries 20000 (GitHub sends its whole list in one answer, so a longer look costs nothing); GitLab pages it, 100 at a time.
+export const GITLAB_ENTRIES = 5000;
+export const LIMITS = { entries: 20000, codeFiles: 800, codeBytes: 300 * 1024, manifests: 40, manifestBytes: 5 * 1024 * 1024, totalBytes: 50 * 1024 * 1024 };
+const CODE_EXT = /\.(m?[jt]sx?|cjs|cts|mts|py|ipynb|sh|bash|zsh|rb|php|go|java|kt|kts|cs|swift|rs|scala|ex|exs|pl|r|lua|dart|vue|svelte|astro|html?|ya?ml|tf|ini|cfg|conf|toml|properties)$/i;   // no .md or .txt: a README that names an API is not a call to it
 const SKIP_DIR = /(^|\/)(node_modules|vendor|bower_components|third_party|site-packages|__pycache__|\.git|\.next|\.nuxt|dist|build|out|coverage|target|Pods|DerivedData)\//i;
 const SKIP_FILE = /(\.min\.(js|css)|\.map|\.lock|-lock\.json|\.snap|\.svg|\.d\.ts)$/i;
 const NAME = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -41,7 +43,7 @@ export function parseGitLabUrl(input) {
 }
 
 // ---- Row 6046: Bitbucket Cloud and Azure DevOps addresses ----
-const BB_HOST = /^(git@bitbucket\.org:|(https?:\/\/)?([^@/\s]+@)?(www\.)?bitbucket\.org\/)/i;
+export const BB_HOST = /^(git@bitbucket\.org:|(https?:\/\/)?([^@/\s]+@)?(www\.)?bitbucket\.org\/)/i;
 const BB_SEG = /^[A-Za-z0-9_.-]{1,100}$/;
 // "https://bitbucket.org/ws/repo", "bitbucket.org/ws/repo/src/dev/", "git@bitbucket.org:ws/repo.git", "https://me@bitbucket.org/ws/repo.git"
 //   -> { host: 'bitbucket', path: 'ws/repo', owner: 'ws', repo: 'repo', ref } or null
@@ -58,7 +60,7 @@ export function parseBitbucketUrl(input) {
   return { host: 'bitbucket', path: `${owner}/${repo}`, owner, repo, ref: ref && /^[A-Za-z0-9_./-]{1,200}$/.test(ref) ? ref : null };
 }
 
-const AZ_HOST = /^(git@ssh\.dev\.azure\.com:v3\/|(https?:\/\/)?([^@/\s]+@)?dev\.azure\.com\/|(https?:\/\/)?([^@/\s]+@)?[a-z0-9-]+\.visualstudio\.com\/)/i;
+export const AZ_HOST = /^(git@ssh\.dev\.azure\.com:v3\/|(https?:\/\/)?([^@/\s]+@)?dev\.azure\.com\/|(https?:\/\/)?([^@/\s]+@)?[a-z0-9-]+\.visualstudio\.com\/)/i;
 const AZ_ORG = /^[A-Za-z0-9][A-Za-z0-9-]{0,49}$/;
 const AZ_NAME = /^[A-Za-z0-9_()][A-Za-z0-9 _.()-]{0,63}$/;
 const dc = (x) => { try { return decodeURIComponent(x); } catch { return null; } };
@@ -143,16 +145,37 @@ export function projectTarget(r) {
 // The share link that runs the scan again: /repo/<owner>/<repo> for GitHub, /scan/?repo=<target> for the other hosts
 export const shareUrl = (r) => (r.host && r.host !== 'github' ? `/scan/?repo=${E(projectTarget(r))}` : `/repo/${r.owner}/${r.repo}`);
 
+// Row 7124: when a repository holds more code files than one scan reads, the files most likely to call an outside service
+// come first: a vendor in the path, then the words such files usually carry; tests, samples and generated code come last.
+// It was the first ones by name, so a call in pkg/tools/web_search.go or .../Search/Google/SearchClient.cs was never read.
+const VENDOR_PATH = /google|bing|openai|anthropic|claude|gemini|gpt|cohere|mistral|aws|amazon|azure|twitter|facebook|instagram|linkedin|pinterest|youtube|clearbit|crunchbase|proxycurl|fullcontact|lusha|stripe|paypal|shopify|slack|twilio|sendgrid|mailchimp|hubspot|salesforce|firebase|heroku|yahoo|alexa/i;
+const OUTSIDE_PATH = /search|client|api|provider|integration|connector|adapter|gateway|webhook|http|fetch|sdk|external|remote|service|llm|model|analytics|tracking|enrich|scrap|crawl/i;
+const ASIDE_PATH = /(^|[/._-])(tests?|specs?|__tests__|__mocks__|mocks?|fixtures?|testdata|e2e|examples?|samples?|demos?|benchmarks?|docs?|generated|migrations?|locales?|i18n|translations?)([/._-]|$)|\.(g|designer|pb|generated)\.[a-z]+$/i;
+const TESTS_NAME = /[a-z0-9]Tests?[./]/;   // FooTests.cs, FooTest/; capital T, so not "latest/"
+// Somebody else's code kept inside the repository: a libraries folder, or a folder named with a full version (awsphpsdk_3_356_37).
+const LIBRARY_PATH = /(^|\/)(librar(y|ies)|libs|externals?|3rdparty)\/|[-_]v?\d+([._]\d+)+\//i;
+export function readRank(path) {
+  if (LIBRARY_PATH.test(path)) return 4;
+  if (ASIDE_PATH.test(path) || TESTS_NAME.test(path)) return 3;
+  const near = path.split('/').slice(-3).join('/');   // the file and its two folders: the project's own name does not count
+  return VENDOR_PATH.test(near) ? 0 : OUTSIDE_PATH.test(near) ? 1 : 2;
+}
+
 // Which files of the tree are read, and why the others are not. Pure (tested).
-export function pickFiles(tree, { codeFiles = LIMITS.codeFiles, totalBytes = LIMITS.totalBytes } = {}) {
+// Row 7308: more: names read on top of the code (settings, texts); first: names that come before all others when there are too many files.
+export function pickFiles(tree, { codeFiles = LIMITS.codeFiles, totalBytes = LIMITS.totalBytes, more = null, first = null } = {}) {
   const manifests = [];
   const code = [];
+  let found = [];
+  const json = [];
+  const locks = [];   // row 6848: which package tool the repository uses, from names alone (pnpm and Bun lock files are not read)
   const skipped = { big: 0, vendored: 0, over: 0 };
   let bytes = 0;
   for (const t of tree.slice(0, LIMITS.entries)) {
     if (t.type !== 'blob' || typeof t.path !== 'string') continue;
     const base = t.path.split('/').pop();
     if (SKIP_DIR.test(t.path)) { if (kindOf(base, '') || CODE_EXT.test(base)) skipped.vendored += 1; continue; }
+    if (/^(pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|package-lock\.json)$/.test(base) && locks.length < 50) locks.push(t.path);
     if (kindOf(base, '')) {
       if ((t.size || 0) > LIMITS.manifestBytes) { skipped.big += 1; continue; }
       if (manifests.length >= LIMITS.manifests) { skipped.over += 1; continue; }
@@ -160,13 +183,32 @@ export function pickFiles(tree, { codeFiles = LIMITS.codeFiles, totalBytes = LIM
       bytes += t.size || 0;
       continue;
     }
-    if (!CODE_EXT.test(base) || SKIP_FILE.test(base)) continue;
+    // Row 6228: a JSON file (config, n8n workflow) is read too, after the code and only in the room code leaves; the Scan
+    // page matches it for AI model ids only.
+    const extra = more && more.test(t.path);
+    if (/\.json$/i.test(base) && !SKIP_FILE.test(base) && !extra) { if ((t.size || 0) <= LIMITS.codeBytes) json.push(t); continue; }
+    if ((!CODE_EXT.test(base) && !extra) || SKIP_FILE.test(base)) continue;
     if ((t.size || 0) > LIMITS.codeBytes) { skipped.big += 1; continue; }
+    found.push(t);
+  }
+  if (found.length > codeFiles) {   // row 7124
+    const all = found.map((t, i) => ({ t, i, r: first && first.test(t.path) && readRank(t.path) < 3 ? 0 : readRank(t.path) })).sort((a, b) => a.r - b.r || a.i - b.i);
+    // Names are a hint, no proof: at least a quarter of the room is for the ordinary files, in the order of the list.
+    const likely = all.filter((x) => x.r < 2);
+    const room = Math.max(codeFiles - all.filter((x) => x.r === 2).length, Math.ceil(codeFiles * 0.75));
+    found = [...likely.slice(0, room), ...all.filter((x) => x.r === 2), ...likely.slice(room), ...all.filter((x) => x.r > 2)].map((x) => x.t);
+  }
+  for (const t of found) {
     if (code.length >= codeFiles || bytes + (t.size || 0) > totalBytes) { skipped.over += 1; continue; }
     code.push(t);
     bytes += t.size || 0;
   }
-  return { manifests, code, skipped, bytes };
+  for (const t of json) {
+    if (code.length >= codeFiles || bytes + (t.size || 0) > totalBytes) break;
+    code.push(t);
+    bytes += t.size || 0;
+  }
+  return { manifests, code, skipped, bytes, locks };
 }
 
 async function gh(win, path) {
@@ -219,7 +261,7 @@ async function gl(win, path) {
   if (!res.ok) throw new Error('GitLab did not answer. Try again in a minute.');
   return res;
 }
-// The whole file list, 100 entries a page (keyset pages), up to LIMITS.entries.
+// The whole file list, 100 entries a page (keyset pages), up to GITLAB_ENTRIES.
 async function glTree(win, id, sha, onStatus, label) {
   const out = [];
   let url = `/projects/${id}/repository/tree?recursive=true&per_page=100&pagination=keyset&ref=${encodeURIComponent(sha)}`;
@@ -230,7 +272,7 @@ async function glTree(win, id, sha, onStatus, label) {
     for (const t of Array.isArray(page) ? page : []) out.push({ type: t.type, path: t.path });
     const next = /<([^>]+)>;\s*rel="next"/.exec(res.headers.get('link') || '');
     url = next ? next[1].replace(GL, '') : null;
-    if (out.length >= LIMITS.entries) { more = Boolean(url); url = null; }
+    if (out.length >= GITLAB_ENTRIES) { more = Boolean(url); url = null; }
     if (url && out.length % 1000 === 0) onStatus(`Listed ${out.length} files of ${label}...`);
   }
   return { tree: out, truncated: more };
@@ -243,7 +285,7 @@ async function glRaw(win, id, sha, path) {
     return null;
   }
 }
-async function readGitLab(win, target, onStatus) {
+async function readGitLab(win, target, onStatus, wants) {
   onStatus(`Reading ${target.path} on GitLab...`);
   const id = encodeURIComponent(target.path);
   const meta = await (await gl(win, `/projects/${id}`)).json();
@@ -254,7 +296,7 @@ async function readGitLab(win, target, onStatus) {
   const path = meta.path_with_namespace || target.path;
   const r = { host: 'gitlab', path, owner: path.split('/')[0], repo: path.split('/').pop(), sha: commit.id, ref, archived: Boolean(meta.archived), pushedAt: String(commit.committed_date || meta.last_activity_at || '').slice(0, 10) };
   const { tree, truncated } = await glTree(win, id, r.sha, onStatus, path);
-  const pick = pickFiles(tree, { codeFiles: GITLAB_CODE_FILES });
+  const pick = pickFiles(tree, { codeFiles: GITLAB_CODE_FILES, ...wants });
   return { r, pick, truncated, read: (p) => glRaw(win, id, r.sha, p), concurrency: 8 };
 }
 
@@ -295,7 +337,7 @@ async function azRaw(win, t, sha, path) {
     return null;
   }
 }
-async function readAzure(win, target, onStatus) {
+async function readAzure(win, target, onStatus, wants) {
   onStatus(`Reading ${target.path} on Azure DevOps...`);
   const meta = await az(win, `${azBase(target)}?api-version=${AZ_API}`);
   if (meta.project && meta.project.visibility && meta.project.visibility !== 'public') throw new Error('That repository is not public. Only public repositories can be scanned here.');
@@ -309,7 +351,7 @@ async function readAzure(win, target, onStatus) {
   const r = { host: 'azure', org: t.org, project: t.project, repo: t.repo, owner: t.org, path: `${t.org}/${t.project}/${t.repo}`, sha: c.commitId, ref, archived: false, pushedAt: String(c.committer?.date || '').slice(0, 10) };
   const list = await az(win, `${azBase(t)}/items?scopePath=%2F&recursionLevel=Full&versionDescriptor.version=${c.commitId}&versionDescriptor.versionType=commit&api-version=${AZ_API}`);
   const tree = (list.value || []).filter((x) => x.gitObjectType === 'blob' && typeof x.path === 'string').map((x) => ({ type: 'blob', path: x.path.replace(/^\//, '') }));
-  const pick = pickFiles(tree, { codeFiles: AZURE_CODE_FILES });
+  const pick = pickFiles(tree, { codeFiles: AZURE_CODE_FILES, ...wants });
   return { r, pick, truncated: tree.length > LIMITS.entries, read: (p) => azRaw(win, t, c.commitId, p), concurrency: 6 };
 }
 
@@ -328,12 +370,12 @@ async function readBitbucket(win, target) {
 }
 
 // -> { host, owner, repo, path?, sha, ref, archived, pushedAt, truncated, manifests: [{path, text}], code: [{path, text}], skipped, failed }
-export async function readRepo(win, target, onStatus = () => {}) {
+export async function readRepo(win, target, onStatus = () => {}, wants = {}) {
   if (target.host === 'bitbucket') { onStatus(`Reading ${target.path} on Bitbucket (through scriptsold.com; nothing is kept)...`); return readBitbucket(win, target); }
-  const src = target.host === 'gitlab' ? await readGitLab(win, target, onStatus) : target.host === 'azure' ? await readAzure(win, target, onStatus) : await readGitHub(win, target, onStatus);
+  const src = target.host === 'gitlab' ? await readGitLab(win, target, onStatus, wants) : target.host === 'azure' ? await readAzure(win, target, onStatus, wants) : await readGitHub(win, target, onStatus, wants);
   const { r, pick } = src;
   const jobs = [...pick.manifests.map((t) => ({ t, kind: 'manifests' })), ...pick.code.map((t) => ({ t, kind: 'code' }))];
-  const out = { ...r, truncated: src.truncated, manifests: [], code: [], skipped: pick.skipped, failed: 0, files: jobs.length };
+  const out = { ...r, truncated: src.truncated, manifests: [], code: [], skipped: pick.skipped, locks: pick.locks || [], failed: 0, files: jobs.length };
   let done = 0;
   const worker = async () => {
     while (jobs.length) {
@@ -352,7 +394,7 @@ export async function readRepo(win, target, onStatus = () => {}) {
   return out;
 }
 
-async function readGitHub(win, target, onStatus) {
+async function readGitHub(win, target, onStatus, wants) {
   onStatus(`Reading ${target.owner}/${target.repo} on GitHub...`);
   const meta = await gh(win, `/repos/${target.owner}/${target.repo}`);
   if (meta.private) throw new Error('That repository is private. Only public repositories can be scanned here.');
@@ -360,6 +402,6 @@ async function readGitHub(win, target, onStatus) {
   const commit = await gh(win, `/repos/${meta.owner.login}/${meta.name}/commits/${encodeURIComponent(ref)}`);
   const r = { host: 'github', owner: meta.owner.login, repo: meta.name, sha: commit.sha, ref, archived: Boolean(meta.archived), pushedAt: String(commit.commit?.committer?.date || meta.pushed_at || '').slice(0, 10) };
   const tree = await gh(win, `/repos/${r.owner}/${r.repo}/git/trees/${commit.sha}?recursive=1`);
-  const pick = pickFiles(tree.tree || []);
+  const pick = pickFiles(tree.tree || [], wants);
   return { r, pick, truncated: Boolean(tree.truncated) || (tree.tree || []).length > LIMITS.entries, read: (p) => raw(win, r, p), concurrency: 12 };
 }

@@ -17,6 +17,24 @@ function hostMatches(host, registryHost) {
   return h === registryHost || h.endsWith('.' + registryHost);
 }
 
+// Row 7124: the addresses on one line that can belong to this API. The address pattern takes very long on a long run of
+// letters (the encoded text in generated or minified files; one repository froze the page for two minutes), so it runs
+// only on a line that holds one of the API's hosts, and on a long line only around each host.
+const LONG_LINE = 2000;
+
+// Row 7162: these model names end on Google Cloud (Vertex AI) only; with an API key Google keeps answering them. A file that asks
+// with a key and shows no sign of Google Cloud is not told that they end.
+const KEY_GOES_ON = /^vertex-gemini-(3-[67]-flash|2-5-flash-lite)$/;
+const ASKS_WITH_KEY = /generativelanguage\.googleapis|\b(GEMINI|GOOGLE)(_AI)?_API_KEY\b|@ai-sdk\/google['"]|google\.generativeai|@google\/generative-ai|genai\.Client\(\s*api_key|GoogleGenAI\(\s*\{\s*apiKey/;
+const ASKS_CLOUD = /vertex|aiplatform|\benterprise\s*[:=]\s*true|GENAI_USE_ENTERPRISE/i;
+const onlyWithKey = (code) => ASKS_WITH_KEY.test(code) && !ASKS_CLOUD.test(code);
+function* urlsOnLine(line, lower, hosts) {
+  const here = hosts.filter((h) => lower.includes(h));
+  if (!here.length) return;
+  if (line.length <= LONG_LINE) { yield* line.matchAll(URL_RE); return; }
+  for (const h of here) for (let at = lower.indexOf(h); at !== -1; at = lower.indexOf(h, at + h.length)) yield* line.slice(Math.max(0, at - 200), at + h.length + 600).matchAll(URL_RE);
+}
+
 function stripQuery(path) {
   return path.split(/[?#]/)[0];
 }
@@ -30,17 +48,30 @@ function authEvidence(api, lines, i) {
   return null;
 }
 
-export function detect(code, registry) {
+// Row 6228: a JSON file (app config, an n8n workflow, package.json settings) names AI models as plain strings, so it is
+// read for AI model retirements only: its URLs and package names are data there, not calls.
+export const MODEL_ONLY_FILE = /\.json$/i;
+// Row 6228: config formats where a model id is written without quotes (`model: claude-1`, `gpt-4:`, `model = gpt-4`).
+// detect(text, registry, { plain: true }) also takes an unquoted id that is a whole value or key there.
+export const PLAIN_CONFIG_FILE = /\.(ya?ml|toml|ini|cfg|conf|properties)$/i;
+const modelOnlyCache = new WeakMap();
+export function modelRegistry(registry) {
+  if (!registry || typeof registry !== 'object') return { apis: [] };
+  if (!modelOnlyCache.has(registry)) modelOnlyCache.set(registry, { ...registry, apis: (registry.apis || []).filter((a) => a.retirement && a.tokens && a.tokens.length) });
+  return modelOnlyCache.get(registry);
+}
+
+export function detect(code, registry, { plain = false } = {}) {
   const lines = code.split('\n');
   const matches = [];
   const seen = new Set();
+  let keyOnly = null;
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
+    const lower = line.toLowerCase();
     for (const api of registry.apis) {
       // host and path
-      URL_RE.lastIndex = 0;
-      let m;
-      while ((m = URL_RE.exec(line))) {
+      for (const m of urlsOnLine(line, lower, api.hosts)) {
         const host = m[1];
         if (!api.hosts.some((h) => hostMatches(host, h))) continue;
         const path = stripQuery(m[2] || '');
@@ -83,18 +114,30 @@ export function detect(code, registry) {
           matches.push({ kind: 'sdk', apiId: api.id, endpointId: null, line: i, urlText: line.trim(), evidence: ['SDK import'] });
         }
       }
+      // Row 7162: a call that is only certain together with something near it. signs: [{ pattern, near, lines }]: near must stand
+      // within that many lines of the call, or anywhere in the text when lines is not given.
+      for (const s of api.signs || []) {
+        if (matches.some((m) => m.apiId === api.id && m.line === i)) break;
+        if (line.length > LONG_LINE || !new RegExp(s.pattern, 'i').test(line)) continue;
+        if (s.near && !new RegExp(s.near, 'im').test(s.lines ? lines.slice(Math.max(0, i - s.lines), i + s.lines + 1).join('\n') : code)) continue;
+        matches.push({ kind: 'sdk', apiId: api.id, endpointId: null, line: i, urlText: line.trim(), evidence: ['call in the code'] });
+      }
       // Row 5992: a retirement entry's model ids, as a whole quoted string ("gpt-4o", never "gpt-4o-mini") or a
       // models/<id> path segment (Vertex AI).
       for (const tok of api.tokens || []) {
         if (!line.includes(tok)) continue;
         const e = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        if (!new RegExp(`(['"\`])${e}\\1|models/${e}(?=[:/?#'"\`\\s]|$)`).test(line)) continue;
+        const quoted = new RegExp(`(['"\`])${e}\\1|models/${e}(?=[:/?#'"\`\\s]|$)`).test(line);
+        // Row 6228: unquoted in a config file (plain), never on a comment line.
+        const bare = !quoted && plain && !/^\s*(#|;|\/\/)/.test(line) && new RegExp(`(?:^|[\\s:=\\[,])${e}(?=\\s*(?:$|[:#,\\]]))`).test(line);
+        if (!quoted && !bare) continue;
+        if (KEY_GOES_ON.test(api.id) && (keyOnly ??= onlyWithKey(code))) continue;
         const key = `${i}:${api.id}:token`;
         if (seen.has(key)) continue;
         seen.add(key);
         const r = api.retirement || {};
         const rep = r.replacement && r.replacement[0];
-        const finding = `${tok} ${api.status === 'ended' ? 'retired' : 'retires'} ${api.date} (${r.vendorName || 'vendor'} notice).${rep ? ` Replace with ${rep}.` : r.replacementText ? ` Replacement named: ${r.replacementText}.` : ''}`;
+        const finding = `${tok} ${api.status === 'ended' ? 'retired' : 'retires'} ${api.date} (${r.vendorName || 'vendor'} notice).${rep ? ` Replace with ${rep}.` : r.replacementText ? ` Replacement named: ${r.replacementText}.` : ''}${r.firstNamed ? ` ${r.firstNamed}` : ''}`;   // row 7532
         matches.push({ kind: 'model', apiId: api.id, endpointId: null, line: i, urlText: tok, finding, evidence: [`model id ${tok}`, ...(rep ? [`replace with ${rep}`] : [])] });
       }
     }
